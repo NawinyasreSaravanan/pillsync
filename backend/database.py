@@ -32,9 +32,11 @@ is_sqlite = DATABASE_URL.startswith("sqlite")
 connect_args = {"check_same_thread": False} if is_sqlite else {}
 engine_kwargs = {
     "pool_pre_ping": True,
+    "pool_size": 1,
+    "max_overflow": 0,
+    "pool_recycle": 180,
     "connect_args": connect_args,
 }
-
 engine = create_engine(DATABASE_URL, **engine_kwargs)
 SessionLocal = scoped_session(sessionmaker(autocommit=False, autoflush=False, bind=engine))
 Base = declarative_base()
