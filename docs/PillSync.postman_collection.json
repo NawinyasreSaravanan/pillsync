@@ -1,0 +1,257 @@
+{
+  "info": {
+    "name": "PillSync API Collection",
+    "description": "End-to-end API collection for PillSync (Auth, RBAC, Profiles, Medications, Schedules, OCR, Refill Prediction, Analytics, Alerts, Admin & Google Calendar).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:3000/api" },
+    { "key": "token", "value": "" },
+    { "key": "patientId", "value": "1" },
+    { "key": "medicationId", "value": "1" }
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "item": [
+        {
+          "name": "GET /health",
+          "request": { "method": "GET", "url": "{{baseUrl}}/health" }
+        }
+      ]
+    },
+    {
+      "name": "Auth & RBAC",
+      "item": [
+        {
+          "name": "POST /auth/login",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"anu@pillsync.health\",\n  \"password\": \"Anu123!\"\n}"
+            },
+            "url": "{{baseUrl}}/auth/login"
+          }
+        },
+        {
+          "name": "POST /auth/register",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"New Patient\",\n  \"email\": \"new@pillsync.health\",\n  \"password\": \"Pass123!\",\n  \"role\": \"patient\"\n}"
+            },
+            "url": "{{baseUrl}}/auth/register"
+          }
+        },
+        {
+          "name": "GET /auth/me",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": "{{baseUrl}}/auth/me"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Profiles & Patients",
+      "item": [
+        {
+          "name": "GET /profile",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": "{{baseUrl}}/profile"
+          }
+        },
+        {
+          "name": "PUT /profile",
+          "request": {
+            "method": "PUT",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"+91 98765 43210\",\n  \"primary_condition\": \"Blood Pressure\"\n}"
+            },
+            "url": "{{baseUrl}}/profile"
+          }
+        },
+        {
+          "name": "GET /patients",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": "{{baseUrl}}/patients"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Medications & Refills",
+      "item": [
+        {
+          "name": "GET /medications",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": "{{baseUrl}}/medications?patient_id={{patientId}}"
+          }
+        },
+        {
+          "name": "POST /medications",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"patient_id\": 1,\n  \"name\": \"Lisinopril\",\n  \"dosage\": \"10 mg\",\n  \"condition_category\": \"Blood Pressure\",\n  \"initial_quantity\": 30,\n  \"remaining_stock\": 30,\n  \"unit\": \"tablets\",\n  \"qty_per_dose\": 1,\n  \"schedule_slots\": [\"morning\"],\n  \"repeat_days\": \"Daily\",\n  \"prescription_expiry\": \"2027-08-31\"\n}"
+            },
+            "url": "{{baseUrl}}/medications"
+          }
+        },
+        {
+          "name": "POST /medications/:id/refill",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"added_quantity\": 30\n}" },
+            "url": "{{baseUrl}}/medications/{{medicationId}}/refill"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Doses, Reminders & OCR",
+      "item": [
+        {
+          "name": "GET /doses/today",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": "{{baseUrl}}/doses/today?patient_id={{patientId}}"
+          }
+        },
+        {
+          "name": "GET /doses/history",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": "{{baseUrl}}/doses/history?patient_id={{patientId}}&period=monthly"
+          }
+        },
+        {
+          "name": "POST /reminders/check-due",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"patient_id\": 1\n}" },
+            "url": "{{baseUrl}}/reminders/check-due"
+          }
+        },
+        {
+          "name": "POST /ocr/extract",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"raw_text\": \"Medication: Metformin 500 mg\\nQty: 60 tablets\\nDirections: Take 1 tablet twice daily with meals\"\n}"
+            },
+            "url": "{{baseUrl}}/ocr/extract"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Analytics, Alerts & Admin",
+      "item": [
+        {
+          "name": "GET /analytics",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": "{{baseUrl}}/analytics?patient_id={{patientId}}"
+          }
+        },
+        {
+          "name": "GET /notifications",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": "{{baseUrl}}/notifications?patient_id={{patientId}}"
+          }
+        },
+        {
+          "name": "POST /alerts/emergency (Patient)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"patient_id\": 1,\n  \"message\": \"Need urgent help with evening medication.\"\n}"
+            },
+            "url": "{{baseUrl}}/alerts/emergency"
+          }
+        },
+        {
+          "name": "GET /caregiver/overview (Caregiver)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": "{{baseUrl}}/caregiver/overview"
+          }
+        },
+        {
+          "name": "GET /admin/overview (Admin)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": "{{baseUrl}}/admin/overview"
+          }
+        },
+        {
+          "name": "GET /admin/audit-logs (Admin)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": "{{baseUrl}}/admin/audit-logs?limit=50"
+          }
+        },
+        {
+          "name": "POST /calendar/sync",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"patient_id\": 1\n}" },
+            "url": "{{baseUrl}}/calendar/sync"
+          }
+        }
+      ]
+    }
+  ]
+}

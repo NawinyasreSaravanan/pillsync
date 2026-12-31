@@ -1781,6 +1781,8 @@ export function mountNodeApi(app: express.Express): void {
     );
     let expiryAlerts = 0;
     let refillAlerts = 0;
+    let courseEndingAlerts = 0;
+    const todayDateMs = new Date(`${todayStr}T00:00:00Z`).getTime();
 
     for (const med of allMeds) {
       const pred = computeRefillPrediction(med, allLogs);
@@ -1815,6 +1817,42 @@ export function mountNodeApi(app: express.Express): void {
           expiryAlerts += 1;
         }
       }
+      if (med.end_date) {
+        const endStr = String(med.end_date).trim().slice(0, 10);
+        const endMs = new Date(`${endStr}T00:00:00Z`).getTime();
+        if (!Number.isNaN(endMs)) {
+          const courseDaysLeft = Math.round((endMs - todayDateMs) / 86400000);
+          if (courseDaysLeft <= 3) {
+            const cLabel =
+              courseDaysLeft < 0
+                ? "Course Completed"
+                : courseDaysLeft === 0
+                  ? "Course Ends Today"
+                  : `Course Ending (${courseDaysLeft}d)`;
+            const cTitle = `${cLabel}: ${med.name}`;
+            const cKey = `${med.patient_id}:${med.id}:course_ending:${cTitle}`;
+            if (!existingAuto.has(cKey)) {
+              existingAuto.add(cKey);
+              store.notifications.push({
+                id: store.nextId.notification++,
+                patient_id: med.patient_id,
+                recipient_user_id: user.id,
+                medication_id: med.id,
+                alert_type: "course_ending",
+                channel: "push",
+                title: cTitle,
+                message:
+                  courseDaysLeft < 0
+                    ? `${med.name} (${med.dosage}) scheduled course ended on ${endStr}. Confirm with your caregiver whether to stop or renew.`
+                    : `${med.name} (${med.dosage}) scheduled course ends on ${endStr} (${courseDaysLeft} day(s) remaining).`,
+                is_read: false,
+                created_at: new Date().toISOString(),
+              });
+              courseEndingAlerts += 1;
+            }
+          }
+        }
+      }
       if (pred.urgency === "critical") {
         const title = `Refill Needed (${todayStr}): ${med.name}`;
         const key = `${med.patient_id}:${med.id}:refill:${title}`;
@@ -1836,13 +1874,14 @@ export function mountNodeApi(app: express.Express): void {
         }
       }
     }
-    if (expiryAlerts > 0 || refillAlerts > 0) saveStore(store);
+    if (expiryAlerts > 0 || refillAlerts > 0 || courseEndingAlerts > 0) saveStore(store);
 
     res.json({
       due_reminders: dueList,
       generated,
       expiry_alerts_generated: expiryAlerts,
       refill_alerts_generated: refillAlerts,
+      course_ending_alerts_generated: courseEndingAlerts,
       checked_at: nowHhmm,
     });
   });
@@ -1985,55 +2024,146 @@ export function mountNodeApi(app: express.Express): void {
     );
     const takenTotal = completed.filter((l) => l.status === "taken").length;
     const missedTotal = completed.filter((l) => l.status === "missed").length;
+    const pendingTotal = logs.filter((l) => l.status === "pending").length;
+    const snoozedTotal = logs.filter((l) => l.status === "snoozed").length;
     const todayStr = isoDateOffset(0);
     const pendingToday = logs.filter(
       (l) =>
         l.scheduled_date === todayStr &&
         (l.status === "pending" || l.status === "snoozed")
     ).length;
-    const adherenceRate = completed.length
-      ? Number(((takenTotal / completed.length) * 100).toFixed(1))
-      : 0.0;
 
-    const dailyTrend = [];
-    for (let offset = -13; offset <= 0; offset++) {
-      const dStr = isoDateOffset(offset);
-      const dLogs = logs.filter((l) => l.scheduled_date === dStr);
-      const t = dLogs.filter((l) => l.status === "taken").length;
-      const m = dLogs.filter((l) => l.status === "missed").length;
-      const denom = t + m;
-      const pct = denom > 0 ? Number(((t / denom) * 100).toFixed(1)) : 0.0;
-      dailyTrend.push({
-        date: dStr,
-        label: formatShortDateLabel(dStr),
-        taken: t,
-        missed: m,
-        adherence_pct: pct,
-      });
-    }
+    const toDayOrdinal = (isoStr: string) =>
+      Math.floor(new Date(`${isoStr}T00:00:00Z`).getTime() / 86400000);
+
+    const medScheduledOn = (med: MedicationRecord, dStr: string) => {
+      if (med.start_date && dStr < String(med.start_date).trim().slice(0, 10)) {
+        return 0;
+      }
+      if (med.end_date && dStr > String(med.end_date).trim().slice(0, 10)) {
+        return 0;
+      }
+      const repeatRaw = String(med.repeat_days || "Daily").trim();
+      const repeatLower = repeatRaw.toLowerCase();
+      if (repeatLower === "alternate days") {
+        const curOrd = toDayOrdinal(dStr);
+        const baseOrd = med.start_date
+          ? toDayOrdinal(String(med.start_date).trim().slice(0, 10))
+          : curOrd;
+        if (Math.abs(curOrd - baseOrd) % 2 !== 0) return 0;
+      } else if (
+        repeatLower !== "daily" &&
+        repeatLower !== "every day" &&
+        repeatLower !== ""
+      ) {
+        const dayNames = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+        const allowed = new Set(
+          repeatRaw
+            .split(",")
+            .map((p) => p.trim().toLowerCase().slice(0, 3))
+            .filter((p) => dayNames.includes(p))
+        );
+        const dt = new Date(`${dStr}T00:00:00Z`);
+        if (allowed.size > 0 && !allowed.has(dayNames[dt.getUTCDay()])) {
+          return 0;
+        }
+      }
+      const slots = String(med.schedule_slots || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return Math.max(slots.length || med.frequency_per_day || 1, 1);
+    };
+
+    const scheduledCountBetween = (startStr: string, endStr: string) => {
+      let totalExpected = 0;
+      const startMs = new Date(`${startStr}T00:00:00Z`).getTime();
+      const endMs = new Date(`${endStr}T00:00:00Z`).getTime();
+      for (let ms = startMs; ms <= endMs; ms += 86400000) {
+        const dStr = new Date(ms).toISOString().slice(0, 10);
+        for (const med of meds) {
+          totalExpected += medScheduledOn(med, dStr);
+        }
+      }
+      return totalExpected;
+    };
+
+    const buildTrend = (endDateStr: string, daysCount: number) => {
+      const endMs = new Date(`${endDateStr}T00:00:00Z`).getTime();
+      const series = [];
+      for (let offset = -(daysCount - 1); offset <= 0; offset++) {
+        const dStr = new Date(endMs + offset * 86400000)
+          .toISOString()
+          .slice(0, 10);
+        const dLogs = logs.filter((l) => l.scheduled_date === dStr);
+        const t = dLogs.filter((l) => l.status === "taken").length;
+        const m = dLogs.filter((l) => l.status === "missed").length;
+        const p = dLogs.filter((l) => l.status === "pending").length;
+        const sn = dLogs.filter((l) => l.status === "snoozed").length;
+        const sched = meds.reduce(
+          (sum, med) => sum + medScheduledOn(med, dStr),
+          0
+        );
+        const expected = Math.max(sched, t + m + p + sn);
+        const pct =
+          expected > 0 ? Number(((t / expected) * 100).toFixed(1)) : 0.0;
+        series.push({
+          date: dStr,
+          label: formatShortDateLabel(dStr),
+          taken: t,
+          missed: m,
+          pending: p,
+          snoozed: sn,
+          expected,
+          unlogged: Math.max(0, expected - (t + m + p + sn)),
+          adherence_pct: pct,
+        });
+      }
+      return series;
+    };
+
+    const dailyTrend = buildTrend(todayStr, 14);
+    const monthlyTrend = buildTrend(todayStr, 30);
+    const loggedDates = Array.from(
+      new Set(completed.map((l) => l.scheduled_date).filter(Boolean))
+    ).sort();
+    const lastLoggedDate = loggedDates.length
+      ? loggedDates[loggedDates.length - 1]
+      : null;
+    const recentActiveTrend = lastLoggedDate
+      ? buildTrend(lastLoggedDate.slice(0, 10), 14)
+      : dailyTrend;
 
     let streakDays = 0;
     let streakBroken = false;
     for (const dayItem of [...dailyTrend.slice(0, -1)].reverse()) {
-      if (!streakBroken && dayItem.missed === 0 && dayItem.taken > 0) {
+      if (
+        !streakBroken &&
+        dayItem.missed === 0 &&
+        dayItem.taken > 0 &&
+        dayItem.taken >= dayItem.expected
+      ) {
         streakDays += 1;
-      } else if (dayItem.missed > 0) {
+      } else if (dayItem.missed > 0 || dayItem.unlogged > 0) {
         streakBroken = true;
       }
     }
 
     const slotConsistency = (["morning", "afternoon", "night"] as const).map(
       (slotName) => {
-        const sLogs = completed.filter((l) => l.slot === slotName);
+        const sLogs = logs.filter((l) => l.slot === slotName);
         const sT = sLogs.filter((l) => l.status === "taken").length;
         const sM = sLogs.filter((l) => l.status === "missed").length;
-        const rate = sLogs.length
-          ? Number(((sT / sLogs.length) * 100).toFixed(1))
-          : 0.0;
+        const sP = sLogs.filter(
+          (l) => l.status === "pending" || l.status === "snoozed"
+        ).length;
+        const denom = sT + sM + sP;
+        const rate = denom ? Number(((sT / denom) * 100).toFixed(1)) : 0.0;
         return {
           slot: slotName.charAt(0).toUpperCase() + slotName.slice(1),
           taken: sT,
           missed: sM,
+          pending: sP,
           rate,
         };
       }
@@ -2080,17 +2210,67 @@ export function mountNodeApi(app: express.Express): void {
       avg_days_left: Number((v.daysSum / v.count).toFixed(1)),
     }));
 
+    const periodSummary = (daysWindow: number) => {
+      const cutoff = isoDateOffset(-(daysWindow - 1));
+      const pLogs = logs.filter(
+        (l) => (l.scheduled_date || "") >= cutoff && (l.scheduled_date || "") <= todayStr
+      );
+      const pTaken = pLogs.filter((l) => l.status === "taken").length;
+      const pMissed = pLogs.filter((l) => l.status === "missed").length;
+      const pPending = pLogs.filter((l) => l.status === "pending").length;
+      const pSnoozed = pLogs.filter((l) => l.status === "snoozed").length;
+      const schedExpected = scheduledCountBetween(cutoff, todayStr);
+      const expected = Math.max(schedExpected, pTaken + pMissed + pPending + pSnoozed);
+      const unlogged = Math.max(0, expected - (pTaken + pMissed + pPending + pSnoozed));
+      return {
+        days: daysWindow,
+        taken: pTaken,
+        missed: pMissed,
+        pending: pPending,
+        snoozed: pSnoozed,
+        unlogged,
+        expected,
+        total_logged: pTaken + pMissed,
+        adherence_rate:
+          expected > 0 ? Number(((pTaken / expected) * 100).toFixed(1)) : 0.0,
+      };
+    };
+
+    const weeklySummary = periodSummary(7);
+    const monthlySummary = periodSummary(30);
+    const overallExpected = Math.max(
+      monthlySummary.expected,
+      takenTotal + missedTotal + pendingTotal + snoozedTotal
+    );
+    const overallUnlogged = Math.max(
+      0,
+      overallExpected - (takenTotal + missedTotal + pendingTotal + snoozedTotal)
+    );
+    const adherenceRate =
+      overallExpected > 0
+        ? Number(((takenTotal / overallExpected) * 100).toFixed(1))
+        : 0.0;
+
     res.json({
       adherence_rate: adherenceRate,
       streak_days: streakDays,
       taken_count: takenTotal,
       missed_count: missedTotal,
+      pending_count: pendingTotal,
+      snoozed_count: snoozedTotal,
+      unlogged_count: overallUnlogged,
+      expected_count: overallExpected,
       pending_today: pendingToday,
       active_medications: meds.length,
       low_stock_count: refillRunway.filter(
         (r) => r.urgency === "critical" || r.urgency === "warning"
       ).length,
+      weekly_summary: weeklySummary,
+      monthly_summary: monthlySummary,
+      last_logged_date: lastLoggedDate,
       daily_trend: dailyTrend,
+      monthly_trend: monthlyTrend,
+      recent_active_trend: recentActiveTrend,
       slot_consistency: slotConsistency,
       condition_distribution: conditionDistribution,
       refill_runway: refillRunway,

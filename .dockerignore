@@ -1,0 +1,15 @@
+node_modules
+dist
+build
+.git
+.aistudio
+.venv
+.pydeps
+__pycache__
+*.pyc
+*.log
+.env
+.env.local
+backend/credentials.json
+backend/token.json
+backend/pillsync.db

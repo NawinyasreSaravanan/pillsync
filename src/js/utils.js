@@ -459,6 +459,8 @@ export function renderBarTrendSvg(dailyTrend = [], selectedIndex = -1, chartMode
     })
     .join("");
 
+  const labelStep = Math.max(2, Math.ceil(dailyTrend.length / 8));
+
   if (chartMode === "area") {
     const pts = dailyTrend.map((d, idx) => {
       const pct = Math.max(0, Math.min(100, Number(d.adherence_pct || 0)));
@@ -472,13 +474,14 @@ export function renderBarTrendSvg(dailyTrend = [], selectedIndex = -1, chartMode
     const nodes = pts
       .map((p) => {
         const isSelected = p.idx === selectedIndex;
-        const fill = p.pct >= 80 ? "#0F766E" : p.pct >= 50 ? "#D97706" : "#DC2626";
-        const showLabel = p.idx % 2 === 0 || p.idx === pts.length - 1 || isSelected;
+        const hasLogs = Number(p.d.taken || 0) + Number(p.d.missed || 0) > 0;
+        const fill = !hasLogs ? "#94A3B8" : p.pct >= 80 ? "#0F766E" : p.pct >= 50 ? "#D97706" : "#DC2626";
+        const showLabel = p.idx % labelStep === 0 || p.idx === pts.length - 1 || isSelected;
         return `
           <g data-trend-idx="${p.idx}" data-trend-pct="${p.pct}" data-trend-taken="${p.d.taken}" data-trend-missed="${p.d.missed}" data-trend-label="${escapeHtml(p.d.label)}" class="cursor-pointer">
             <rect x="${(p.x - colW / 2).toFixed(1)}" y="${padT}" width="${colW.toFixed(1)}" height="${chartH + padB}" fill="transparent" />
             ${isSelected ? `<line x1="${p.x.toFixed(1)}" y1="${padT}" x2="${p.x.toFixed(1)}" y2="${padT + chartH}" stroke="#0F766E" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.55" />` : ""}
-            <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${isSelected ? 6 : 4}" fill="${fill}" stroke="#ffffff" stroke-width="2" />
+            <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${isSelected ? 6 : hasLogs ? 4.5 : 3}" fill="${fill}" stroke="#ffffff" stroke-width="2" />
             ${showLabel ? `<text x="${p.x.toFixed(1)}" y="${height - 8}" text-anchor="middle" class="${isSelected ? "fill-teal-700 dark:fill-teal-400 font-bold" : "fill-slate-500"} text-[10px]">${escapeHtml(p.d.label)}</text>` : ""}
           </g>
         `;
@@ -506,16 +509,19 @@ export function renderBarTrendSvg(dailyTrend = [], selectedIndex = -1, chartMode
 
   const bars = dailyTrend
     .map((d, idx) => {
+      const taken = Number(d.taken || 0);
+      const missed = Number(d.missed || 0);
+      const hasLogs = taken + missed > 0;
       const pct = Math.max(0, Math.min(100, Number(d.adherence_pct || 0)));
-      const barH = Math.max(5, (pct / 100) * chartH);
+      const barH = !hasLogs ? 5 : pct === 0 && missed > 0 ? 10 : Math.max(10, (pct / 100) * chartH);
       const x = padL + idx * colW + (colW - barW) / 2;
       const y = padT + chartH - barH;
       const isSelected = idx === selectedIndex;
-      const fill = pct >= 80 ? "#0F766E" : pct >= 50 ? "#D97706" : pct > 0 ? "#DC2626" : "#CBD5E1";
-      const showLabel = idx % 2 === 0 || idx === dailyTrend.length - 1 || isSelected;
+      const fill = !hasLogs ? "#CBD5E1" : pct >= 80 ? "#0F766E" : pct >= 50 ? "#D97706" : "#DC2626";
+      const showLabel = idx % labelStep === 0 || idx === dailyTrend.length - 1 || isSelected;
       return `
-        <g data-trend-idx="${idx}" data-trend-pct="${pct}" data-trend-taken="${d.taken}" data-trend-missed="${d.missed}" data-trend-label="${escapeHtml(d.label)}" class="cursor-pointer group">
-          <rect x="${(x - 4).toFixed(1)}" y="${padT}" width="${(barW + 8).toFixed(1)}" height="${chartH}" rx="4"
+        <g data-trend-idx="${idx}" data-trend-pct="${pct}" data-trend-taken="${taken}" data-trend-missed="${missed}" data-trend-label="${escapeHtml(d.label)}" class="cursor-pointer group">
+          <rect x="${(x - 2).toFixed(1)}" y="${padT}" width="${(barW + 4).toFixed(1)}" height="${chartH}" rx="4"
             fill="${isSelected ? "rgba(15,118,110,0.1)" : "transparent"}" />
           <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW}" height="${barH.toFixed(1)}" rx="4" fill="${fill}"
             opacity="${selectedIndex === -1 || isSelected ? "1" : "0.5"}"
@@ -550,9 +556,12 @@ export function bindChartTooltips(root) {
       el.addEventListener("mouseenter", (e) => {
         const label = el.getAttribute("data-trend-label") || "";
         const pct = el.getAttribute("data-trend-pct") || "0";
-        const taken = el.getAttribute("data-trend-taken") || "0";
-        const missed = el.getAttribute("data-trend-missed") || "0";
-        tooltip.innerHTML = `<div class="font-bold">${escapeHtml(label)} · ${escapeHtml(pct)}%</div><div class="opacity-80 tabular-nums">${escapeHtml(taken)} taken · ${escapeHtml(missed)} missed</div>`;
+        const taken = Number(el.getAttribute("data-trend-taken") || "0");
+        const missed = Number(el.getAttribute("data-trend-missed") || "0");
+        const hasLogs = taken + missed > 0;
+        tooltip.innerHTML = hasLogs
+          ? `<div class="font-bold">${escapeHtml(label)} · ${escapeHtml(pct)}%</div><div class="opacity-80 tabular-nums">${taken} taken · ${missed} missed</div>`
+          : `<div class="font-bold">${escapeHtml(label)}</div><div class="opacity-80">No doses logged</div>`;
         const rect = wrap.getBoundingClientRect();
         const me = /** @type {MouseEvent} */ (e);
         tooltip.style.left = `${me.clientX - rect.left}px`;

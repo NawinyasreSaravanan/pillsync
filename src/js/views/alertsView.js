@@ -12,6 +12,9 @@ function alertTypeBadge(alertType) {
   if (t === "expiry") {
     return `<span class="text-[11px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-400">Rx Expiry</span>`;
   }
+  if (t === "course_ending") {
+    return `<span class="text-[11px] font-semibold uppercase tracking-wide text-teal-700 dark:text-teal-400">Course Ending</span>`;
+  }
   if (t === "refill") {
     return `<span class="text-[11px] font-semibold uppercase tracking-wide text-amber-600 dark:text-amber-400">Refill</span>`;
   }
@@ -130,6 +133,7 @@ export function renderAlertsView(container, state) {
                 { id: "missed_dose", label: "Missed Dose" },
                 { id: "refill", label: "Refill" },
                 { id: "expiry", label: "Rx Expiry" },
+                { id: "course_ending", label: "Course Ending" },
                 { id: "caregiver_ping", label: "Caregiver" },
               ]
                 .map(
@@ -318,13 +322,14 @@ export function renderAlertsView(container, state) {
       const dueCount = res?.due_reminders?.length || 0;
       const expCount = res?.expiry_alerts_generated || 0;
       const refCount = res?.refill_alerts_generated || 0;
-      const totalNew = (res?.generated || 0) + expCount + refCount;
+      const courseCount = res?.course_ending_alerts_generated || 0;
+      const totalNew = (res?.generated || 0) + expCount + refCount + courseCount;
       state.showToast(
         totalNew > 0
-          ? `Generated ${res?.generated || 0} dose, ${refCount} refill, and ${expCount} expiry alert(s)`
+          ? `Generated ${res?.generated || 0} dose, ${refCount} refill, ${expCount} expiry, and ${courseCount} course-ending alert(s)`
           : dueCount > 0
           ? `${dueCount} due reminder(s) verified`
-          : "No new due, refill, or expiry alerts",
+          : "No new due, refill, expiry, or course-ending alerts",
         totalNew > 0 ? "info" : "success"
       );
       if (totalNew > 0) {

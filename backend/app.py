@@ -33,11 +33,45 @@ from models import (
     Role,
     User,
 )
+import time
+from collections import defaultdict
+from email_service import send_alert_email
 from ocr_service import parse_prescription_text, run_tesseract_on_base64
 from refill_engine import compute_refill_prediction
 from seed import seed_database
 
 app = Flask(__name__)
+
+_RATE_BUCKETS: dict[str, list[float]] = defaultdict(list)
+_RATE_LOCK = threading.Lock()
+
+
+def _is_rate_limited(bucket_key: str, max_requests: int = 60, window_seconds: int = 60) -> bool:
+    """Lightweight sliding-window IP rate limiter for auth endpoints."""
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _RATE_LOCK:
+        hits = [ts for ts in _RATE_BUCKETS[bucket_key] if ts > cutoff]
+        if len(hits) >= max_requests:
+            _RATE_BUCKETS[bucket_key] = hits
+            return True
+        hits.append(now)
+        _RATE_BUCKETS[bucket_key] = hits
+        return False
+
+
+def _send_email_if_enabled(db, recipient_user_id, subject: str, body: str) -> bool:
+    """Send optional SMTP email alert if the recipient user has email_enabled."""
+    if not recipient_user_id:
+        return False
+    target = db.query(User).filter(User.id == recipient_user_id).first()
+    if not target or not target.email:
+        return False
+    setting = db.query(NotificationSetting).filter(NotificationSetting.user_id == target.id).first()
+    if setting and not setting.email_enabled:
+        return False
+    return send_alert_email(target.email, subject, body)
+
 
 
 def _ensure_schema_extensions():
@@ -89,6 +123,8 @@ def add_cors_headers(response):
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     return response
 
 
@@ -271,6 +307,9 @@ def health_check():
 
 @app.post("/api/auth/login")
 def login():
+    client_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "local").split(",")[0].strip()
+    if _is_rate_limited(f"login:{client_ip}", max_requests=60, window_seconds=60):
+        return jsonify({"error": "Too many login attempts. Please wait a minute and try again."}), 429
     data = request.get_json(silent=True) or {}
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
@@ -292,6 +331,9 @@ def login():
 
 @app.post("/api/auth/register")
 def register():
+    client_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "local").split(",")[0].strip()
+    if _is_rate_limited(f"register:{client_ip}", max_requests=30, window_seconds=60):
+        return jsonify({"error": "Too many registration attempts. Please try again shortly."}), 429
     data = request.get_json(silent=True) or {}
     name = (data.get("name") or "").strip()
     email = (data.get("email") or "").strip().lower()
@@ -956,7 +998,7 @@ def check_due_reminders():
         if generated > 0:
             db.commit()
 
-        # Also check Prescription Expiry & Low-Stock Refill Alerts (deduplicated per day)
+        # Also check Prescription Expiry, Course-Ending & Low-Stock Refill Alerts (deduplicated)
         all_meds = (
             db.query(Medication)
             .filter(Medication.patient_id.in_(target_ids), Medication.is_active == True)
@@ -969,13 +1011,15 @@ def check_due_reminders():
             db.query(NotificationLog)
             .filter(
                 NotificationLog.patient_id.in_(target_ids),
-                NotificationLog.alert_type.in_(["expiry", "refill"]),
+                NotificationLog.alert_type.in_(["expiry", "refill", "course_ending"]),
             )
             .all()
         )
         existing_auto_keys = {(n.patient_id, n.medication_id, n.alert_type, n.title) for n in existing_auto}
         expiry_alerts = 0
         refill_generated = 0
+        course_ending_alerts = 0
+        today_date = date.today()
 
         for med in all_meds:
             pred = compute_refill_prediction(med, dose_logs=all_logs_for_refill)
@@ -985,6 +1029,11 @@ def check_due_reminders():
                 title = f"{label}: {med.name}"
                 if (med.patient_id, med.id, "expiry", title) not in existing_auto_keys:
                     existing_auto_keys.add((med.patient_id, med.id, "expiry", title))
+                    body = (
+                        f"{med.name} ({med.dosage}) prescription expired on {med.prescription_expiry}. Please renew."
+                        if days_left < 0
+                        else f"{med.name} ({med.dosage}) prescription expires on {med.prescription_expiry} ({days_left} days left)."
+                    )
                     db.add(
                         NotificationLog(
                             patient_id=med.patient_id,
@@ -993,19 +1042,56 @@ def check_due_reminders():
                             alert_type="expiry",
                             channel="email",
                             title=title,
-                            message=(
-                                f"{med.name} ({med.dosage}) prescription expired on {med.prescription_expiry}. Please renew."
-                                if days_left < 0
-                                else f"{med.name} ({med.dosage}) prescription expires on {med.prescription_expiry} ({days_left} days left)."
-                            ),
+                            message=body,
                             is_read=False,
                         )
                     )
+                    _send_email_if_enabled(db, user.id, title, body)
                     expiry_alerts += 1
+
+            # Automated Course-Ending check (<= 3 days remaining or ended)
+            if med.end_date:
+                try:
+                    end_dt = date.fromisoformat(str(med.end_date).strip()[:10])
+                    course_days_left = (end_dt - today_date).days
+                    if course_days_left <= 3:
+                        c_label = (
+                            "Course Completed"
+                            if course_days_left < 0
+                            else "Course Ends Today"
+                            if course_days_left == 0
+                            else f"Course Ending ({course_days_left}d)"
+                        )
+                        c_title = f"{c_label}: {med.name}"
+                        if (med.patient_id, med.id, "course_ending", c_title) not in existing_auto_keys:
+                            existing_auto_keys.add((med.patient_id, med.id, "course_ending", c_title))
+                            c_body = (
+                                f"{med.name} ({med.dosage}) scheduled course ended on {med.end_date}. Confirm with your caregiver whether to stop or renew."
+                                if course_days_left < 0
+                                else f"{med.name} ({med.dosage}) scheduled course ends on {med.end_date} ({course_days_left} day(s) remaining)."
+                            )
+                            db.add(
+                                NotificationLog(
+                                    patient_id=med.patient_id,
+                                    recipient_user_id=user.id,
+                                    medication_id=med.id,
+                                    alert_type="course_ending",
+                                    channel="push",
+                                    title=c_title,
+                                    message=c_body,
+                                    is_read=False,
+                                )
+                            )
+                            _send_email_if_enabled(db, user.id, c_title, c_body)
+                            course_ending_alerts += 1
+                except ValueError:
+                    pass
+
             if pred.get("urgency") == "critical":
                 title = f"Refill Needed ({today_str}): {med.name}"
                 if (med.patient_id, med.id, "refill", title) not in existing_auto_keys:
                     existing_auto_keys.add((med.patient_id, med.id, "refill", title))
+                    r_body = f"{med.name} ({med.dosage}) has {int(med.remaining_stock)} {med.unit} left (~{pred['days_remaining']} days). Please arrange a refill."
                     db.add(
                         NotificationLog(
                             patient_id=med.patient_id,
@@ -1014,13 +1100,14 @@ def check_due_reminders():
                             alert_type="refill",
                             channel="push",
                             title=title,
-                            message=f"{med.name} ({med.dosage}) has {int(med.remaining_stock)} {med.unit} left (~{pred['days_remaining']} days). Please arrange a refill.",
+                            message=r_body,
                             is_read=False,
                         )
                     )
+                    _send_email_if_enabled(db, user.id, title, r_body)
                     refill_generated += 1
 
-        if expiry_alerts > 0 or refill_generated > 0:
+        if expiry_alerts > 0 or refill_generated > 0 or course_ending_alerts > 0:
             db.commit()
 
         return jsonify(
@@ -1029,6 +1116,7 @@ def check_due_reminders():
                 "generated": generated,
                 "expiry_alerts_generated": expiry_alerts,
                 "refill_alerts_generated": refill_generated,
+                "course_ending_alerts_generated": course_ending_alerts,
                 "checked_at": now_hhmm,
             }
         )
@@ -1083,6 +1171,8 @@ def act_on_dose(dose_id):
             if action == "missed" and prev_status != "missed":
                 patient = db.query(PatientProfile).filter(PatientProfile.id == log.patient_id).first()
                 recipient_id = (patient.caregiver_id if patient and patient.caregiver_id else user.id)
+                m_title = f"Missed Dose: {med.name} ({log.slot.title()})"
+                m_body = f"{patient.full_name if patient else 'Patient'} missed {med.name} {med.dosage} scheduled for {log.scheduled_time}."
                 db.add(
                     NotificationLog(
                         patient_id=log.patient_id,
@@ -1090,10 +1180,11 @@ def act_on_dose(dose_id):
                         medication_id=med.id,
                         alert_type="missed_dose",
                         channel="push",
-                        title=f"Missed Dose: {med.name} ({log.slot.title()})",
-                        message=f"{patient.full_name if patient else 'Patient'} missed {med.name} {med.dosage} scheduled for {log.scheduled_time}.",
+                        title=m_title,
+                        message=m_body,
                     )
                 )
+                _send_email_if_enabled(db, recipient_id, m_title, m_body)
 
         db.commit()
         return jsonify(
@@ -1164,53 +1255,125 @@ def get_analytics():
         meds = db.query(Medication).filter(Medication.patient_id.in_(target_ids), Medication.is_active == True).all()
         logs = db.query(DoseLog).filter(DoseLog.patient_id.in_(target_ids)).all()
 
-        completed = [l for l in logs if l.status in ("taken", "missed")]
-        taken_total = sum(1 for l in completed if l.status == "taken")
-        missed_total = sum(1 for l in completed if l.status == "missed")
+        all_logs_completed = [l for l in logs if l.status in ("taken", "missed")]
+        taken_total = sum(1 for l in all_logs_completed if l.status == "taken")
+        missed_total = sum(1 for l in all_logs_completed if l.status == "missed")
+        pending_total = sum(1 for l in logs if l.status == "pending")
+        snoozed_total = sum(1 for l in logs if l.status == "snoozed")
         pending_today = sum(1 for l in logs if l.scheduled_date == date.today().isoformat() and l.status in ("pending", "snoozed"))
-        adherence_rate = round((taken_total / len(completed)) * 100, 1) if completed else 0.0
 
-        # 14-day daily trend
         today = date.today()
-        daily_trend = []
+
+        def _med_scheduled_on(med, target_date: date) -> int:
+            if med.start_date:
+                try:
+                    sd = date.fromisoformat(str(med.start_date).strip()[:10])
+                    if target_date < sd:
+                        return 0
+                except ValueError:
+                    pass
+            if med.end_date:
+                try:
+                    ed = date.fromisoformat(str(med.end_date).strip()[:10])
+                    if target_date > ed:
+                        return 0
+                except ValueError:
+                    pass
+
+            repeat_raw = (med.repeat_days or "Daily").strip()
+            repeat_lower = repeat_raw.lower()
+            if repeat_lower == "alternate days":
+                base_ord = target_date.toordinal()
+                if med.start_date:
+                    try:
+                        base_ord = date.fromisoformat(str(med.start_date).strip()[:10]).toordinal()
+                    except ValueError:
+                        pass
+                if (target_date.toordinal() - base_ord) % 2 != 0:
+                    return 0
+            elif repeat_lower not in ("daily", "every day", ""):
+                day_map = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+                allowed = {day_map[p.strip().lower()[:3]] for p in repeat_raw.split(",") if p.strip().lower()[:3] in day_map}
+                if allowed and target_date.weekday() not in allowed:
+                    return 0
+
+            slots_list = [s.strip() for s in (med.schedule_slots or "").split(",") if s.strip()]
+            return max(len(slots_list) or int(med.frequency_per_day or 1), 1)
+
+        def _scheduled_count_between(start_date: date, end_date: date) -> int:
+            total_expected = 0
+            cur = start_date
+            while cur <= end_date:
+                for med in meds:
+                    total_expected += _med_scheduled_on(med, cur)
+                cur += timedelta(days=1)
+            return total_expected
+
+        # Trend builder helper (real logged doses vs scheduled doses)
+        def _build_trend(end_date: date, days_count: int):
+            series = []
+            for offset in range(days_count - 1, -1, -1):
+                d_obj = end_date - timedelta(days=offset)
+                d_str = d_obj.isoformat()
+                d_logs = [l for l in logs if l.scheduled_date == d_str]
+                t = sum(1 for l in d_logs if l.status == "taken")
+                m = sum(1 for l in d_logs if l.status == "missed")
+                p = sum(1 for l in d_logs if l.status == "pending")
+                sn = sum(1 for l in d_logs if l.status == "snoozed")
+                sched = sum(_med_scheduled_on(med, d_obj) for med in meds)
+                expected = max(sched, t + m + p + sn)
+                pct = round((t / expected) * 100, 1) if expected > 0 else 0.0
+                series.append(
+                    {
+                        "date": d_str,
+                        "label": d_obj.strftime("%b %d"),
+                        "taken": t,
+                        "missed": m,
+                        "pending": p,
+                        "snoozed": sn,
+                        "expected": expected,
+                        "unlogged": max(0, expected - (t + m + p + sn)),
+                        "adherence_pct": pct,
+                    }
+                )
+            return series
+
+        daily_trend = _build_trend(today, 14)
+        monthly_trend = _build_trend(today, 30)
+
+        logged_dates = sorted({l.scheduled_date for l in all_logs_completed if l.scheduled_date})
+        last_logged_date = logged_dates[-1] if logged_dates else None
+        recent_active_trend = daily_trend
+        if last_logged_date:
+            try:
+                last_dt = date.fromisoformat(str(last_logged_date)[:10])
+                recent_active_trend = _build_trend(last_dt, 14)
+            except ValueError:
+                recent_active_trend = daily_trend
+
         streak_days = 0
         streak_broken = False
-        for offset in range(13, -1, -1):
-            d_obj = today - timedelta(days=offset)
-            d_str = d_obj.isoformat()
-            d_logs = [l for l in logs if l.scheduled_date == d_str]
-            t = sum(1 for l in d_logs if l.status == "taken")
-            m = sum(1 for l in d_logs if l.status == "missed")
-            denom = t + m
-            pct = round((t / denom) * 100, 1) if denom > 0 else 0.0
-            daily_trend.append(
-                {
-                    "date": d_str,
-                    "label": d_obj.strftime("%b %d"),
-                    "taken": t,
-                    "missed": m,
-                    "adherence_pct": pct,
-                }
-            )
-
         for day_item in reversed(daily_trend[:-1]):
-            if not streak_broken and day_item["missed"] == 0 and day_item["taken"] > 0:
+            if not streak_broken and day_item["missed"] == 0 and day_item["taken"] > 0 and day_item["taken"] >= day_item["expected"]:
                 streak_days += 1
-            elif day_item["missed"] > 0:
+            elif day_item["missed"] > 0 or day_item["unlogged"] > 0:
                 streak_broken = True
 
-        # Slot consistency
+        # Slot consistency (includes pending & snoozed against logged slot entries)
         slot_consistency = []
         for slot_name in ("morning", "afternoon", "night"):
-            s_logs = [l for l in completed if l.slot == slot_name]
+            s_logs = [l for l in logs if l.slot == slot_name]
             s_t = sum(1 for l in s_logs if l.status == "taken")
             s_m = sum(1 for l in s_logs if l.status == "missed")
-            rate = round((s_t / len(s_logs)) * 100, 1) if s_logs else 0.0
+            s_p = sum(1 for l in s_logs if l.status in ("pending", "snoozed"))
+            denom = s_t + s_m + s_p
+            rate = round((s_t / denom) * 100, 1) if denom else 0.0
             slot_consistency.append(
                 {
                     "slot": slot_name.title(),
                     "taken": s_t,
                     "missed": s_m,
+                    "pending": s_p,
                     "rate": rate,
                 }
             )
@@ -1252,16 +1415,59 @@ def get_analytics():
             for v in cond_map.values()
         ]
 
+        # Weekly (7-day) & Monthly (30-day) summary reports (includes unlogged/pending/snoozed scheduled doses)
+        def _period_summary(days_window: int):
+            window_start = today - timedelta(days=days_window - 1)
+            cutoff = window_start.isoformat()
+            end_iso = today.isoformat()
+            period_logs = [l for l in logs if cutoff <= (l.scheduled_date or "") <= end_iso]
+            p_taken = sum(1 for l in period_logs if l.status == "taken")
+            p_missed = sum(1 for l in period_logs if l.status == "missed")
+            p_pending = sum(1 for l in period_logs if l.status == "pending")
+            p_snoozed = sum(1 for l in period_logs if l.status == "snoozed")
+            sched_expected = _scheduled_count_between(window_start, today)
+            expected = max(sched_expected, p_taken + p_missed + p_pending + p_snoozed)
+            unlogged = max(0, expected - (p_taken + p_missed + p_pending + p_snoozed))
+            p_rate = round((p_taken / expected) * 100, 1) if expected > 0 else 0.0
+            return {
+                "days": days_window,
+                "taken": p_taken,
+                "missed": p_missed,
+                "pending": p_pending,
+                "snoozed": p_snoozed,
+                "unlogged": unlogged,
+                "expected": expected,
+                "total_logged": p_taken + p_missed,
+                "adherence_rate": p_rate,
+            }
+
+        weekly_summary = _period_summary(7)
+        monthly_summary = _period_summary(30)
+
+        # Overall adherence includes scheduled/pending/snoozed/unlogged doses (not logged taken+missed alone)
+        overall_expected = max(monthly_summary["expected"], taken_total + missed_total + pending_total + snoozed_total)
+        overall_unlogged = max(0, overall_expected - (taken_total + missed_total + pending_total + snoozed_total))
+        adherence_rate = round((taken_total / overall_expected) * 100, 1) if overall_expected > 0 else 0.0
+
         return jsonify(
             {
                 "adherence_rate": adherence_rate,
                 "streak_days": streak_days,
                 "taken_count": taken_total,
                 "missed_count": missed_total,
+                "pending_count": pending_total,
+                "snoozed_count": snoozed_total,
+                "unlogged_count": overall_unlogged,
+                "expected_count": overall_expected,
                 "pending_today": pending_today,
                 "active_medications": len(meds),
                 "low_stock_count": sum(1 for r in refill_runway if r["urgency"] in ("critical", "warning")),
+                "weekly_summary": weekly_summary,
+                "monthly_summary": monthly_summary,
+                "last_logged_date": last_logged_date,
                 "daily_trend": daily_trend,
+                "monthly_trend": monthly_trend,
+                "recent_active_trend": recent_active_trend,
                 "slot_consistency": slot_consistency,
                 "condition_distribution": condition_distribution,
                 "refill_runway": refill_runway,
@@ -1369,16 +1575,18 @@ def send_emergency_alert():
         patient = db.query(PatientProfile).filter(PatientProfile.id == patient_id).first()
         recipient_id = (patient.caregiver_id if patient and patient.caregiver_id else user.id)
 
+        em_title = f"EMERGENCY ALERT: {patient.full_name if patient else user.name}"
         notif = NotificationLog(
             patient_id=patient_id,
             recipient_user_id=recipient_id,
             alert_type="emergency",
             channel="sms",
-            title=f"EMERGENCY ALERT: {patient.full_name if patient else user.name}",
+            title=em_title,
             message=message,
             is_read=False,
         )
         db.add(notif)
+        _send_email_if_enabled(db, recipient_id, em_title, message)
         _log_audit(db, user, "EMERGENCY_ALERT", "notifications", f"Emergency alert for patient #{patient_id}: {message[:120]}")
         db.commit()
         db.refresh(notif)
@@ -1767,6 +1975,95 @@ def sync_google_calendar():
         db.close()
 
 
+def _run_scheduled_alert_scan():
+    """Background 6-hour sweep for low-stock refills, prescription expiry, and course-ending meds."""
+    today = date.today()
+    today_str = today.isoformat()
+    db = SessionLocal()
+    try:
+        meds = db.query(Medication).filter(Medication.is_active == True).all()
+        if not meds:
+            return
+        logs = db.query(DoseLog).all()
+        patients_map = {p.id: p for p in db.query(PatientProfile).all()}
+        existing = (
+            db.query(NotificationLog)
+            .filter(NotificationLog.alert_type.in_(["refill", "expiry", "course_ending"]))
+            .all()
+        )
+        existing_keys = {(n.patient_id, n.medication_id, n.alert_type, n.title) for n in existing}
+        created = 0
+
+        for med in meds:
+            patient = patients_map.get(med.patient_id)
+            recipient_id = (patient.caregiver_id if patient and patient.caregiver_id else (patient.user_id if patient else None))
+            pred = compute_refill_prediction(med, dose_logs=logs)
+
+            if pred.get("urgency") == "critical":
+                title = f"Refill Needed ({today_str}): {med.name}"
+                if (med.patient_id, med.id, "refill", title) not in existing_keys:
+                    existing_keys.add((med.patient_id, med.id, "refill", title))
+                    body = f"{med.name} ({med.dosage}) has {int(med.remaining_stock)} {med.unit} left (~{pred['days_remaining']} days). Please arrange a refill."
+                    db.add(NotificationLog(patient_id=med.patient_id, recipient_user_id=recipient_id, medication_id=med.id, alert_type="refill", channel="email", title=title, message=body, is_read=False))
+                    _send_email_if_enabled(db, recipient_id, title, body)
+                    created += 1
+
+            if pred.get("expiry_status") in ("expired", "expiring_soon"):
+                days_left = pred.get("expiry_days_left")
+                label = "Prescription Expired" if days_left < 0 else f"Prescription Expiring ({days_left}d)"
+                title = f"{label}: {med.name}"
+                if (med.patient_id, med.id, "expiry", title) not in existing_keys:
+                    existing_keys.add((med.patient_id, med.id, "expiry", title))
+                    body = (
+                        f"{med.name} ({med.dosage}) prescription expired on {med.prescription_expiry}. Please renew."
+                        if days_left < 0
+                        else f"{med.name} ({med.dosage}) prescription expires on {med.prescription_expiry} ({days_left} days left)."
+                    )
+                    db.add(NotificationLog(patient_id=med.patient_id, recipient_user_id=recipient_id, medication_id=med.id, alert_type="expiry", channel="email", title=title, message=body, is_read=False))
+                    _send_email_if_enabled(db, recipient_id, title, body)
+                    created += 1
+
+            if med.end_date:
+                try:
+                    end_dt = date.fromisoformat(str(med.end_date).strip()[:10])
+                    c_left = (end_dt - today).days
+                    if c_left <= 3:
+                        c_label = "Course Completed" if c_left < 0 else "Course Ends Today" if c_left == 0 else f"Course Ending ({c_left}d)"
+                        c_title = f"{c_label}: {med.name}"
+                        if (med.patient_id, med.id, "course_ending", c_title) not in existing_keys:
+                            existing_keys.add((med.patient_id, med.id, "course_ending", c_title))
+                            c_body = f"{med.name} ({med.dosage}) course ends on {med.end_date} ({c_left} day(s))."
+                            db.add(NotificationLog(patient_id=med.patient_id, recipient_user_id=recipient_id, medication_id=med.id, alert_type="course_ending", channel="push", title=c_title, message=c_body, is_read=False))
+                            _send_email_if_enabled(db, recipient_id, c_title, c_body)
+                            created += 1
+                except ValueError:
+                    pass
+
+        if created > 0:
+            db.commit()
+            print(f"[PillSync-Scheduler] Generated {created} scheduled alert(s).")
+    except Exception as exc:
+        print(f"[PillSync-Scheduler] Sweep error: {exc}")
+    finally:
+        db.close()
+
+
+def _start_background_alert_monitor():
+    if os.environ.get("PILLSYNC_ENABLE_SCHEDULER", "1").strip() == "0":
+        return
+    interval_hours = max(1.0, float(os.environ.get("PILLSYNC_SCHEDULER_INTERVAL_HOURS", "6")))
+    interval_sec = interval_hours * 3600.0
+
+    def _loop():
+        while True:
+            _run_scheduled_alert_scan()
+            time.sleep(interval_sec)
+
+    thread = threading.Thread(target=_loop, name="pillsync-alert-scheduler", daemon=True)
+    thread.start()
+
+
 if __name__ == "__main__":
+    _start_background_alert_monitor()
     port = int(os.environ.get("FLASK_PORT", "5001"))
     app.run(host="127.0.0.1", port=port, debug=False)

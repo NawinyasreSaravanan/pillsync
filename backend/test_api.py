@@ -65,6 +65,7 @@ def run_tests():
     assert p_res.status_code == 200
     patient_id = p_res.get_json()["patients"][0]["id"]
     near_expiry = (date.today() + timedelta(days=10)).isoformat()
+    near_course_end = (date.today() + timedelta(days=2)).isoformat()
 
     med_res = client.post(
         "/api/medications",
@@ -79,6 +80,7 @@ def run_tests():
             "qty_per_dose": 1,
             "schedule_slots": ["morning"],
             "prescription_expiry": near_expiry,
+            "end_date": near_course_end,
         },
         headers=headers,
     )
@@ -104,17 +106,19 @@ def run_tests():
     assert hist_res.status_code == 200, hist_res.get_json()
     assert hist_res.get_json()["summary"]["taken"] >= 1
 
-    # 7. Check due reminders + expiry/refill alert generation + deduplication
+    # 7. Check due reminders + expiry/refill/course-ending alert generation + deduplication
     due1 = client.post("/api/reminders/check-due", json={"patient_id": patient_id}, headers=headers)
     assert due1.status_code == 200, due1.get_json()
     due1_data = due1.get_json()
     assert due1_data["expiry_alerts_generated"] >= 1
     assert due1_data["refill_alerts_generated"] >= 1
+    assert due1_data["course_ending_alerts_generated"] >= 1
 
     due2 = client.post("/api/reminders/check-due", json={"patient_id": patient_id}, headers=headers)
     assert due2.status_code == 200
     assert due2.get_json()["expiry_alerts_generated"] == 0
     assert due2.get_json()["refill_alerts_generated"] == 0
+    assert due2.get_json()["course_ending_alerts_generated"] == 0
 
     # 8. Emergency Caregiver Alert trigger (accessible to patients)
     em_res = client.post(
@@ -123,7 +127,7 @@ def run_tests():
         headers=headers,
     )
     assert em_res.status_code == 201, em_res.get_json()
-    assert em_res.get_json()["notification"]["alert_type"] == "emergency"
+    assert em_res.get_json()["alert_type"] == "emergency"
 
     # 9. Test OCR extraction endpoint
     img = Image.new("RGB", (600, 260), color="white")
@@ -146,12 +150,14 @@ def run_tests():
     ext = ocr_res.get_json()["extraction"]
     print("OCR Extraction:", ext["name"], ext["dosage"], ext["quantity"])
 
-    # 10. Analytics endpoint (includes expiry_status & expiry_days_left)
+    # 10. Analytics endpoint (includes expiry_status, weekly_summary & monthly_summary)
     an_res = client.get(f"/api/analytics?patient_id={patient_id}", headers=headers)
     assert an_res.status_code == 200
     an_data = an_res.get_json()
     assert len(an_data["daily_trend"]) == 14
     assert an_data["refill_runway"][0]["expiry_status"] == "expiring_soon"
+    assert an_data["weekly_summary"]["days"] == 7
+    assert an_data["monthly_summary"]["days"] == 30
     print("Analytics OK: adherence", an_data["adherence_rate"], "%")
 
     # 11. Admin Audit Logs endpoint
@@ -168,6 +174,11 @@ def run_tests():
         print("Audit Logs OK:", len(logs), "events")
 
     print("All PillSync Flask + SQLAlchemy + RBAC + Alerts + Audit tests passed!")
+
+
+def test_pillsync_end_to_end():
+    """Pytest entrypoint."""
+    run_tests()
 
 
 if __name__ == "__main__":

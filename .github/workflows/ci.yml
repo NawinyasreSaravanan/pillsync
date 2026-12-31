@@ -1,0 +1,51 @@
+name: PillSync CI
+
+on:
+  push:
+    branches: ["main", "master", "**"]
+  pull_request:
+    branches: ["main", "master"]
+
+jobs:
+  frontend-and-types:
+    name: TypeScript Lint & Vite Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run build
+
+  backend-tests:
+    name: Python Backend Compile & E2E Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r backend/requirements.txt pytest
+      - name: Syntax check Python modules
+        run: python -m py_compile backend/app.py backend/auth.py backend/database.py backend/email_service.py backend/google_calendar.py backend/models.py backend/ocr_service.py backend/refill_engine.py backend/seed.py backend/test_api.py
+      - name: Run PillSync API & RBAC tests
+        env:
+          DATABASE_URL: sqlite:///:memory:
+          PILLSYNC_ENABLE_SCHEDULER: "0"
+        run: pytest backend/test_api.py -v
+
+  java-services:
+    name: Java Scheduler & Refill Predictor Compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+      - run: javac java/ReminderScheduler.java java/RefillPredictor.java
